@@ -51,6 +51,16 @@ bool HeliumLayoutStateController::IsDynamicLayout() const {
   return GetBrowserLayout() == HeliumLayoutType::kDynamic;
 }
 
+bool HeliumLayoutStateController::IsSidebarLayout() const {
+  return GetBrowserLayout() == HeliumLayoutType::kSidebar;
+}
+
+bool HeliumLayoutStateController::HasVerticalTabStrip() const {
+  const HeliumLayoutType layout = GetBrowserLayout();
+  return layout == HeliumLayoutType::kVertical ||
+         layout == HeliumLayoutType::kSidebar;
+}
+
 bool HeliumLayoutStateController::IsZenModeEnabled() const {
   return pref_service_->GetBoolean(prefs::kHeliumZenMode);
 }

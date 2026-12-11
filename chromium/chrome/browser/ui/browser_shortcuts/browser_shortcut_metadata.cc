@@ -23,9 +23,12 @@ namespace browser_shortcuts {
 namespace {
 
 bool ShouldUseVerticalCollapseLabel(const PrefService* prefs) {
-  return prefs && prefs->GetBoolean(prefs::kVerticalCollapseShortcut) &&
-         prefs->GetInteger(prefs::kHeliumLayout) ==
-             std::to_underlying(HeliumLayoutType::kVertical);
+  if (!prefs || !prefs->GetBoolean(prefs::kVerticalCollapseShortcut)) {
+    return false;
+  }
+  const int layout = prefs->GetInteger(prefs::kHeliumLayout);
+  return layout == std::to_underlying(HeliumLayoutType::kVertical) ||
+         layout == std::to_underlying(HeliumLayoutType::kSidebar);
 }
 
 bool ShouldUseCopyPageUrlLabel(const PrefService* prefs) {
@@ -274,6 +277,8 @@ std::optional<BrowserShortcutCommandLabel> GetBrowserShortcutCommandLabel(
       return Label(IDS_SHORTCUT_COMMAND_SWITCH_TO_COMPACT_LAYOUT);
     case IDC_BROWSER_LAYOUT_VERTICAL:
       return Label(IDS_SHORTCUT_COMMAND_SWITCH_TO_VERTICAL_LAYOUT);
+    case IDC_BROWSER_LAYOUT_SIDEBAR:
+      return Label(IDS_SHORTCUT_COMMAND_SWITCH_TO_SIDEBAR_LAYOUT);
     case IDC_OPTIONS:
       return Label(IDS_SETTINGS);
     case IDC_HELP_PAGE_VIA_KEYBOARD:
@@ -347,6 +352,7 @@ std::vector<int> GetBrowserShortcutCommandsWithoutDefault(
   commands.push_back(IDC_BROWSER_LAYOUT_DYNAMIC);
   commands.push_back(IDC_BROWSER_LAYOUT_COMPACT);
   commands.push_back(IDC_BROWSER_LAYOUT_VERTICAL);
+  commands.push_back(IDC_BROWSER_LAYOUT_SIDEBAR);
   commands.push_back(IDC_TOGGLE_ZEN_MODE);
   commands.push_back(IDC_OPTIONS);
   return commands;

@@ -18,7 +18,8 @@ enum class HeliumLayoutType {
   kCompact = 1,
   kVertical = 2,
   kDynamic = 3,
-  kMaxValue = kDynamic,
+  kSidebar = 4,
+  kMaxValue = kSidebar,
 };
 
 class HeliumLayoutStateController {
@@ -39,6 +40,8 @@ class HeliumLayoutStateController {
   bool IsCompactLayout() const;
   bool IsVerticalLayout() const;
   bool IsDynamicLayout() const;
+  bool IsSidebarLayout() const;
+  bool HasVerticalTabStrip() const;
   bool IsZenModeEnabled() const;
 
   void SetBrowserLayout(HeliumLayoutType layout);

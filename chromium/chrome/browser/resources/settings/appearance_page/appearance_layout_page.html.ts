@@ -78,6 +78,7 @@ export function getHtml(this: SettingsAppearanceLayoutPageElement) {
     </settings-toggle-button>
     <settings-toggle-button class="hr"
         pref-key="helium.browser.zen_mode_top_chrome_pinned"
+        ?hidden="${!this.showZenModeTopChromePinSetting_()}"
         label="$i18n{zenModePinToolbar}">
     </settings-toggle-button>
   </div>

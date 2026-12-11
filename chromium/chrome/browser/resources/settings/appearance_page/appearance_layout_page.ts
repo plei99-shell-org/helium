@@ -24,6 +24,7 @@ enum BrowserLayout {
   COMPACT = 1,
   VERTICAL = 2,
   DYNAMIC = 3,
+  SIDEBAR = 4,
 }
 
 interface BrowserLayoutOption {
@@ -86,6 +87,11 @@ export class SettingsAppearanceLayoutPageElement extends
       name: loadTimeData.getString('browserLayoutVertical'),
       preview: 'vertical',
     },
+    {
+      value: BrowserLayout.SIDEBAR,
+      name: loadTimeData.getString('browserLayoutSidebar'),
+      preview: 'sidebar',
+    },
   ];
 
   protected accessor tabStripUnificationEnabled_: boolean =
@@ -102,7 +108,9 @@ export class SettingsAppearanceLayoutPageElement extends
   }
 
   protected showVerticalSettings_(): boolean {
-    return this.browserLayoutPref_?.value === BrowserLayout.VERTICAL;
+    const layout = this.browserLayoutPref_?.value;
+    return layout === BrowserLayout.VERTICAL ||
+        layout === BrowserLayout.SIDEBAR;
   }
 
   protected showVerticalTabsExpandOnHoverSetting_(): boolean {
@@ -116,7 +124,13 @@ export class SettingsAppearanceLayoutPageElement extends
   }
 
   protected showCenteredLocationBarSetting_(): boolean {
-    return this.browserLayoutPref_?.value !== BrowserLayout.COMPACT;
+    const layout = this.browserLayoutPref_?.value;
+    return layout !== BrowserLayout.COMPACT &&
+        layout !== BrowserLayout.SIDEBAR;
+  }
+
+  protected showZenModeTopChromePinSetting_(): boolean {
+    return this.browserLayoutPref_?.value !== BrowserLayout.SIDEBAR;
   }
 }
 

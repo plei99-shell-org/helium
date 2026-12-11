@@ -75,13 +75,20 @@
   grid-template-rows: var(--preview-bar-height) 1fr;
 }
 
+.browser-layout-preview.sidebar {
+  grid-template-areas: 'toolbar content' 'tabs content';
+  grid-template-columns: 28% 1fr;
+  grid-template-rows: calc(var(--preview-bar-height) * 2) 1fr;
+}
+
 .preview-tabs {
   display: flex;
   gap: var(--preview-spacing);
   grid-area: tabs;
 }
 
-.vertical .preview-tabs {
+.vertical .preview-tabs,
+.sidebar .preview-tabs {
   flex-direction: column;
 }
 
@@ -100,7 +107,8 @@
   width: 25%;
 }
 
-.vertical .preview-tabs div {
+.vertical .preview-tabs div,
+.sidebar .preview-tabs div {
   height: var(--preview-bar-height);
   width: auto;
 }
