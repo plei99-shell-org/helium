@@ -1,0 +1,528 @@
+--- a/chrome/browser/ui/views/frame/browser_view.cc
++++ b/chrome/browser/ui/views/frame/browser_view.cc
+@@ -368,6 +368,7 @@
+ #include "ui/views/accessibility/view_accessibility.h"
+ #include "ui/views/accessibility/view_accessibility_utils.h"
+ #include "ui/views/animation/compositor_animation_runner.h"
++#include "ui/views/background.h"
+ #include "ui/views/bubble/bubble_dialog_delegate_view.h"
+ #include "ui/views/controls/button/menu_button.h"
+ #include "ui/views/controls/textfield/textfield.h"
+@@ -591,6 +592,36 @@
+ BEGIN_METADATA(TopContainerOverlayView)
+ END_METADATA
+
++// A layer above the web contents keeps the native field and its popup in
++// the browser widget's coordinate space, independent of the sliding sidebar.
++class SidebarOmniboxOverlay : public views::View {
++  METADATA_HEADER(SidebarOmniboxOverlay, views::View)
++
++ public:
++  explicit SidebarOmniboxOverlay(BrowserView* browser_view)
++      : browser_view_(browser_view) {
++    SetPaintToLayer();
++    layer()->SetFillsBoundsOpaquely(false);
++    SetBackground(views::CreateSolidBackground(SkColorSetARGB(34, 9, 18, 36)));
++    SetVisible(false);
++  }
++
++  bool OnMousePressed(const ui::MouseEvent& event) override {
++    // Unhandled presses inside the field can bubble up from its decorations.
++    if (!browser_view_->GetLocationBarView()->GetMirroredBounds().Contains(
++            event.location())) {
++      browser_view_->CancelSidebarOmnibox();
++    }
++    return true;
++  }
++
++ private:
++  const raw_ptr<BrowserView> browser_view_;
++};
++
++BEGIN_METADATA(SidebarOmniboxOverlay)
++END_METADATA
++
+ // A view targeter for the overlay view, which makes sure the overlay view
+ // itself is never a target for events, but its children (i.e. top_container)
+ // may be.
+@@ -1226,10 +1257,6 @@
+
+   GetViewAccessibility().SetRole(ax::mojom::Role::kClient);
+
+-  if (GetFocusManager()) {
+-    focus_manager_observation_.Observe(GetFocusManager());
+-  }
+-
+   if (auto* global_error_service =
+           GlobalErrorServiceFactory::GetForProfile(GetProfile())) {
+     global_error_observation_.Observe(global_error_service);
+@@ -1264,6 +1291,8 @@
+ }
+
+ BrowserView::~BrowserView() {
++  RestoreSidebarOmnibox();
++  sidebar_omnibox_overlay_ = nullptr;
+   if (browser_shortcut_service_) {
+     browser_shortcut_service_->RemoveObserver(this);
+     browser_shortcut_service_ = nullptr;
+@@ -1667,6 +1696,78 @@
+          toolbar_ && vertical_tab_strip_region_view_;
+ }
+
++bool BrowserView::IsSidebarOmniboxOpen() const {
++  return sidebar_omnibox_overlay_ && sidebar_omnibox_overlay_->GetVisible();
++}
++
++bool BrowserView::ShowSidebarOmnibox() {
++  LocationBarView* bar = GetLocationBarView();
++  if (!ShouldDrawSidebarToolbar() || !IsToolbarVisible() || !bar ||
++      bar->is_full_webui_omnibox() || bar->GetWidget() != GetWidget() ||
++      suppress_layout_for_teardown_) {
++    return false;
++  }
++
++  if (!IsSidebarOmniboxOpen()) {
++    if (!sidebar_omnibox_overlay_) {
++      sidebar_omnibox_overlay_ =
++          AddChildViewAt(std::make_unique<SidebarOmniboxOverlay>(this),
++                         GetIndexOf(window_scrim_view_).value());
++    }
++    // Moving a focused Views subtree clears focus. Move before requesting
++    // focus and starting autocomplete so results use the final screen bounds.
++    toolbar_->SetSidebarOmniboxOverlay(sidebar_omnibox_overlay_);
++    sidebar_omnibox_overlay_->SetVisible(true);
++    LayoutSidebarOmnibox();
++  }
++  bar->FocusLocation(/*is_user_initiated=*/true,
++                     /*clear_focus_if_failed=*/true);
++  RestoreSidebarOmniboxIfUnfocused();
++  return true;
++}
++
++void BrowserView::LayoutSidebarOmnibox() {
++  if (!IsSidebarOmniboxOpen()) {
++    return;
++  }
++
++  sidebar_omnibox_overlay_->SetBoundsRect(GetLocalBounds());
++  // Keep the native height: the results frame cuts out exactly this much
++  // space for the editor. Leave room on either side for its shadow.
++  const int bar_width = std::min(std::max(0, width() - 40),
++                                 std::clamp(width() * 2 / 3, 480, 720));
++  const int bar_height = GetLayoutConstant(LayoutConstant::kLocationBarHeight);
++  const int top =
++      std::min({height() / 6, 120, std::max(0, height() - bar_height)});
++  GetLocationBarView()->SetBounds((width() - bar_width) / 2, top, bar_width,
++                                  bar_height);
++}
++
++void BrowserView::RestoreSidebarOmnibox() {
++  if (!IsSidebarOmniboxOpen()) {
++    return;
++  }
++  toolbar_->SetSidebarOmniboxOverlay(nullptr);
++  sidebar_omnibox_overlay_->SetVisible(false);
++}
++
++void BrowserView::RestoreSidebarOmniboxIfUnfocused() {
++  if (IsSidebarOmniboxOpen() && !GetLocationBarView()->IsFocusWithin()) {
++    RestoreSidebarOmnibox();
++  }
++}
++
++void BrowserView::CancelSidebarOmnibox() {
++  if (!IsSidebarOmniboxOpen()) {
++    return;
++  }
++  GetLocationBarView()->Revert();
++  RestoreSidebarOmnibox();
++  if (auto* contents = GetActiveWebContents()) {
++    contents->Focus();
++  }
++}
++
+ bool BrowserView::HasSidebarCaptionButtons() const {
+   const auto* frame = GetFrameView();
+   return ShouldDrawSidebarToolbar() && frame &&
+@@ -1899,6 +2000,9 @@
+
+ void BrowserView::OnToolbarTabStripStateChanged(
+     HeliumLayoutStateController* controller) {
++  if (!ShouldDrawSidebarToolbar()) {
++    RestoreSidebarOmnibox();
++  }
+   if (!horizontal_tab_strip_region_view_) {
+     return;
+   }
+@@ -2839,6 +2943,7 @@
+                                      int reason) {
+   CHECK(new_contents, base::NotFatalUntil::M162);
+   TRACE_EVENT0("ui", "BrowserView::OnActiveTabChanged");
++  RestoreSidebarOmnibox();
+   views::WebView* active_contents_view = GetActiveContentsWebView();
+   bool tab_change_in_split_view =
+       IsTabChangeInSplitView(old_contents, new_contents);
+@@ -3268,7 +3373,12 @@
+   if (ShouldDrawSidebarToolbar()) {
+     if (zen_mode_enabled_) {
+       RevealZenModeSideChromeImmediately();
+-    } else if (IsVerticalTabStripCollapsed()) {
++    }
++    // A collapsed rail need not expand or resize the page for Cmd/Ctrl+L.
++    if (is_user_initiated && ShowSidebarOmnibox()) {
++      return;
++    }
++    if (!zen_mode_enabled_ && IsVerticalTabStripCollapsed()) {
+       if (auto* vts_controller =
+               tabs::VerticalTabStripStateController::From(browser_)) {
+         vts_controller->RequestCollapse(false);
+@@ -5105,6 +5215,7 @@
+   // Permanently suppress layout during teardown to avoid running layout on
+   // destroying child views or widgets.
+   suppress_layout_for_teardown_ = true;
++  RestoreSidebarOmnibox();
+
+   // Destroy any remaining WebContents early on. Doing so may result in
+   // calling back to one of the Views/LayoutManagers or supporting classes of
+@@ -5899,6 +6010,7 @@
+   }
+
+   LayoutSuperclass<views::View>(this);
++  LayoutSidebarOmnibox();
+
+   // TODO(jamescook): Why was this in the middle of layout code?
+   toolbar_->location_bar()->UpdateFocusBehavior(IsToolbarVisible());
+@@ -6001,6 +6113,12 @@
+ }
+
+ void BrowserView::AddedToWidget() {
++  // The focus manager is available only after attachment, including reattach
++  // following a theme change. RemovedFromWidget resets the observation.
++  if (GetFocusManager()) {
++    focus_manager_observation_.Observe(GetFocusManager());
++  }
++
+   // BrowserView may be added to a widget more than once if the user changes
+   // themes after starting the browser. Do not re-initialize BrowserView in
+   // this case.
+@@ -7188,6 +7306,15 @@
+ }
+ void BrowserView::OnDidChangeFocus(View* focused_before, View* focused_now) {
+   UpdateAccessibleNameForRootView();
++  if (IsSidebarOmniboxOpen() &&
++      !sidebar_omnibox_overlay_->Contains(focused_now)) {
++    // Focus can change during layout or view removal. Finish the transition
++    // before changing parents, and ignore transient focus changes.
++    base::SingleThreadTaskRunner::GetCurrentDefault()->PostTask(
++        FROM_HERE,
++        base::BindOnce(&BrowserView::RestoreSidebarOmniboxIfUnfocused,
++                       weak_ptr_factory_.GetWeakPtr()));
++  }
+   if (zen_mode_enabled_) {
+     UpdateZenModeRevealFromCursor();
+   }
+--- a/chrome/browser/ui/views/frame/browser_view.h
++++ b/chrome/browser/ui/views/frame/browser_view.h
+@@ -381,6 +381,11 @@
+   bool ShouldDrawSidebarToolbar() const;
+   bool HasSidebarCaptionButtons() const;
+
++  // Explicit edits use the native omnibox above the page in Sidebar layout.
++  bool IsSidebarOmniboxOpen() const;
++  bool ShowSidebarOmnibox();
++  void CancelSidebarOmnibox();
++
+   // Returns whether or not strokes should be drawn around and under the tabs.
+   bool ShouldDrawTabStrokes() const;
+
+@@ -970,6 +975,10 @@
+
+   void OnToolbarTabStripStateChanged(HeliumLayoutStateController* controller);
+
++  void LayoutSidebarOmnibox();
++  void RestoreSidebarOmnibox();
++  void RestoreSidebarOmniboxIfUnfocused();
++
+   // Zen mode helpers.
+   void OnZenModeSideChromePinnedPrefChanged();
+   void OnZenModeTopChromePinnedPrefChanged();
+@@ -1515,6 +1524,8 @@
+
+   std::unique_ptr<TabCyclingEventHandler> tab_cycling_event_handler_;
+
++  raw_ptr<views::View> sidebar_omnibox_overlay_ = nullptr;
++
+   // Zen mode state.
+   std::unique_ptr<views::EventMonitor> zen_mode_event_monitor_;
+   // Whether zen mode uncollapsed the vertical tab strip for floating.
+--- a/chrome/browser/ui/views/location_bar/location_bar_view_browsertest.cc
++++ b/chrome/browser/ui/views/location_bar/location_bar_view_browsertest.cc
+@@ -54,6 +54,7 @@
+ #include "chrome/browser/ui/views/page_action/test_support/page_action_test_accessor.h"
+ #include "chrome/browser/ui/views/toolbar/webui_toolbar_web_view.h"
+ #include "chrome/common/chrome_features.h"
++#include "chrome/common/pref_names.h"
+ #include "chrome/grit/generated_resources.h"
+ #include "chrome/test/base/in_process_browser_test.h"
+ #include "chrome/test/base/ui_test_utils.h"
+@@ -61,6 +62,7 @@
+ #include "components/omnibox/browser/aim_eligibility_service_features.h"
+ #include "components/omnibox/browser/omnibox_prefs.h"
+ #include "components/permissions/permission_request_manager.h"
++#include "components/prefs/pref_service.h"
+ #include "components/security_state/core/security_state.h"
+ #include "components/tabs/public/tab_interface.h"
+ #include "components/zoom/zoom_controller.h"
+@@ -169,6 +171,88 @@
+   base::test::ScopedFeatureList scoped_feature_list_;
+ };
+
++IN_PROC_BROWSER_TEST_F(LocationBarViewBrowserTest, SidebarOmniboxPlacement) {
++  auto* view = BrowserView::GetBrowserViewForBrowser(browser());
++  ASSERT_TRUE(view->ShouldDrawSidebarToolbar());
++  auto* bar = GetLocationBarView();
++  ASSERT_TRUE(bar);
++  auto* toolbar = bar->parent();
++  auto* editor = bar->omnibox_view();
++  auto* prefs = browser()->GetProfile()->GetPrefs();
++
++  for (bool frameless : {false, true}) {
++    SCOPED_TRACE(frameless);
++    prefs->SetBoolean(prefs::kHeliumZenMode, frameless);
++    prefs->SetBoolean(prefs::kHeliumZenModeSidebarPinned, false);
++    // Automatic focus should keep the field in its sidebar slot.
++    view->SetFocusToLocationBar(/*is_user_initiated=*/false);
++    views::test::RunScheduledLayout(view);
++    ASSERT_EQ(toolbar, bar->parent());
++    ASSERT_TRUE(bar->IsDrawn());
++    const auto slot = bar->GetBoundsInScreen();
++    const auto page = view->contents_container()->GetBoundsInScreen();
++
++    const gfx::Point point = editor->GetLocalBounds().CenterPoint();
++    auto click = [&](ui::EventType type) {
++      return ui::MouseEvent(type, point, point, base::TimeTicks::Now(),
++                            ui::EF_LEFT_MOUSE_BUTTON, ui::EF_LEFT_MOUSE_BUTTON);
++    };
++    ASSERT_TRUE(editor->OnMousePressed(click(ui::EventType::kMousePressed)));
++    EXPECT_EQ(toolbar, bar->parent());
++    editor->OnMouseReleased(click(ui::EventType::kMouseReleased));
++    views::test::RunScheduledLayout(view);
++    ASSERT_TRUE(view->IsSidebarOmniboxOpen());
++    EXPECT_TRUE(editor->HasFocus());
++    const auto expanded = bar->GetBoundsInScreen();
++    EXPECT_GT(expanded.width(), slot.width());
++    EXPECT_NEAR(expanded.CenterPoint().x(),
++                view->GetBoundsInScreen().CenterPoint().x(), 1);
++    EXPECT_EQ(page, view->contents_container()->GetBoundsInScreen());
++
++    const std::u16string original = editor->GetText();
++    editor->SetUserText(u"temporary sidebar query", /*update_popup=*/true);
++    EXPECT_TRUE(view->IsSidebarOmniboxOpen());
++    views::View* field = editor;
++    EXPECT_TRUE(field->OnKeyPressed(
++        ui::KeyEvent(ui::EventType::kKeyPressed, ui::VKEY_ESCAPE, 0)));
++    views::test::RunScheduledLayout(view);
++    EXPECT_FALSE(view->IsSidebarOmniboxOpen());
++    EXPECT_EQ(toolbar, bar->parent());
++    EXPECT_EQ(slot, bar->GetBoundsInScreen());
++    EXPECT_EQ(original, editor->GetText());
++
++    chrome::FocusLocationBar(browser());
++    views::test::RunScheduledLayout(view);
++    ASSERT_TRUE(view->IsSidebarOmniboxOpen());
++    EXPECT_TRUE(editor->HasFocus());
++    EXPECT_EQ(expanded, bar->GetBoundsInScreen());
++    EXPECT_EQ(page, view->contents_container()->GetBoundsInScreen());
++    auto* overlay = bar->parent();
++    ASSERT_NE(toolbar, overlay);
++    EXPECT_TRUE(overlay->OnMousePressed(
++        ui::MouseEvent(ui::EventType::kMousePressed, gfx::Point(), gfx::Point(),
++                       base::TimeTicks::Now(), ui::EF_LEFT_MOUSE_BUTTON,
++                       ui::EF_LEFT_MOUSE_BUTTON)));
++    EXPECT_FALSE(view->IsSidebarOmniboxOpen());
++    EXPECT_EQ(toolbar, bar->parent());
++  }
++}
++
++IN_PROC_BROWSER_TEST_F(LocationBarViewBrowserTest, SidebarOmniboxFocusLoss) {
++  auto* view = BrowserView::GetBrowserViewForBrowser(browser());
++  auto* bar = GetLocationBarView();
++  auto* toolbar = bar->parent();
++  chrome::FocusLocationBar(browser());
++  ASSERT_TRUE(view->IsSidebarOmniboxOpen());
++  auto* overlay = bar->parent();
++  chrome::FocusLocationBar(browser());
++  EXPECT_EQ(overlay, bar->parent());
++  view->GetActiveWebContents()->Focus();
++  ASSERT_TRUE(
++      base::test::RunUntil([&] { return !view->IsSidebarOmniboxOpen(); }));
++  EXPECT_EQ(toolbar, bar->parent());
++}
++
+ // Ensure the location bar decoration is added when zooming, and is removed when
+ // the bubble is closed, but only if zoom was reset.
+ IN_PROC_BROWSER_TEST_F(LocationBarViewBrowserTest, LocationBarDecoration) {
+--- a/chrome/browser/ui/views/omnibox/omnibox_view_views.cc
++++ b/chrome/browser/ui/views/omnibox/omnibox_view_views.cc
+@@ -58,6 +58,7 @@
+ #include "chrome/browser/ui/ui_features.h"
+ #include "chrome/browser/ui/view_ids.h"
+ #include "chrome/browser/ui/views/chrome_layout_provider.h"
++#include "chrome/browser/ui/views/frame/browser_view.h"
+ #include "chrome/browser/ui/views/frame/contents_web_view.h"
+ #include "chrome/browser/ui/views/location_bar/icon_label_bubble_view.h"
+ #include "chrome/browser/ui/views/location_bar/location_bar_view.h"
+@@ -161,6 +162,18 @@
+ using ::metrics::OmniboxEventProto;
+ using ::ui::mojom::DragOperation;
+
++BrowserView* GetSidebarBrowser(LocationBarView* bar) {
++  if (!bar || !bar->browser() || bar->is_full_webui_omnibox()) {
++    return nullptr;
++  }
++  BrowserView* view = BrowserView::GetBrowserViewForBrowser(bar->browser());
++  if (!view || view->GetLocationBarView() != bar ||
++      !view->ShouldDrawSidebarToolbar()) {
++    return nullptr;
++  }
++  return view;
++}
++
+ }  // namespace
+
+ // OmniboxState ---------------------------------------------------------------
+@@ -1573,7 +1586,12 @@
+   //  - Or if the textfield is empty, to cover the NTP ZeroSuggest case.
+   if (!base::FeatureList::IsEnabled(omnibox::kShowPopupOnMouseReleased)) {
+     if (event.IsOnlyLeftMouseButton() && (!HasFocus() || GetText().empty())) {
+-      controller()->edit_model()->StartZeroSuggestRequest();
++      // Wait for release before opening results at the centered field. A
++      // drag must still be able to select text in the narrow sidebar.
++      auto* sidebar = GetSidebarBrowser(location_bar_view_);
++      if (!sidebar || sidebar->IsSidebarOmniboxOpen()) {
++        controller()->edit_model()->StartZeroSuggestRequest();
++      }
+     }
+   }
+
+@@ -1677,6 +1695,19 @@
+   const bool should_query_zps =
+       event.IsOnlyLeftMouseButton() &&
+       (select_all_on_mouse_release_ || GetText().empty());
++  if (is_mouse_pressed_ && event.IsOnlyLeftMouseButton() && HasFocus() &&
++      !ExceededDragThreshold(event.root_location() -
++                             GetLastClickRootLocation())) {
++    auto* sidebar = GetSidebarBrowser(location_bar_view_);
++    if (sidebar && !sidebar->IsSidebarOmniboxOpen()) {
++      select_all_on_mouse_release_ = false;
++      is_mouse_pressed_ = false;
++      filter_drag_events_for_unelision_ = false;
++      if (sidebar->ShowSidebarOmnibox()) {
++        return;
++      }
++    }
++  }
+   if (base::FeatureList::IsEnabled(omnibox::kShowPopupOnMouseReleased) &&
+       should_query_zps) {
+     controller()->edit_model()->StartZeroSuggestRequest();
+@@ -2316,6 +2347,13 @@
+       return true;
+     }
+     case ui::VKEY_ESCAPE:
++      if (!IsIMEComposing() && !IsImeShowingPopup()) {
++        auto* sidebar = GetSidebarBrowser(location_bar_view_);
++        if (sidebar && sidebar->IsSidebarOmniboxOpen()) {
++          sidebar->CancelSidebarOmnibox();
++          return true;
++        }
++      }
+       return controller()->edit_model()->OnEscapeKeyPressed();
+
+     case ui::VKEY_CONTROL:
+--- a/chrome/browser/ui/views/toolbar/toolbar_view.cc
++++ b/chrome/browser/ui/views/toolbar/toolbar_view.cc
+@@ -165,8 +165,10 @@
+ #include "ui/views/accessibility/view_accessibility.h"
+ #include "ui/views/actions/action_view_controller.h"
+ #include "ui/views/background.h"
++#include "ui/views/border.h"
+ #include "ui/views/cascading_property.h"
+ #include "ui/views/controls/button/label_button.h"
++#include "ui/views/controls/label.h"
+ #include "ui/views/controls/separator.h"
+ #include "ui/views/layout/fill_layout.h"
+ #include "ui/views/layout/flex_layout.h"
+@@ -2284,6 +2286,38 @@
+          controller->IsSidebarLayout() && browser_view_->GetIsNormalType();
+ }
+
++void ToolbarView::SetSidebarOmniboxOverlay(views::View* overlay) {
++  if (overlay) {
++    // Leave a noninteractive snapshot at the same index. Layout, tab order
++    // after dismissal, and the height of the tab strip stay unchanged.
++    const bool minimal = browser_->GetProfile()->GetPrefs()->GetBoolean(
++        prefs::kHeliumMinimalLocationBar);
++    auto label = std::make_unique<views::Label>(
++        GetLocationBarModel()->GetURLForDisplay(minimal));
++    label->SetHorizontalAlignment(gfx::ALIGN_LEFT);
++    label->SetSubpixelRenderingEnabled(false);
++    label->SetEnabledColor(kColorOmniboxTextDimmed);
++    label->SetBackground(views::CreateRoundedRectBackground(
++        kColorLocationBarBackground, location_bar_view_->GetBorderRadius()));
++    label->SetBorder(views::CreateEmptyBorder(gfx::Insets::VH(0, 10)));
++    label->GetViewAccessibility().SetIsIgnored(true);
++    sidebar_address_placeholder_ = AddChildViewAt(
++        std::move(label), GetIndexOf(location_bar_view_).value());
++    sidebar_address_placeholder_->SetBoundsRect(location_bar_view_->bounds());
++    overlay->AddChildViewRaw(location_bar_view_.get());
++    location_bar_view_->SetVisible(true);
++  } else {
++    auto* placeholder = sidebar_address_placeholder_.get();
++    AddChildViewAt(location_bar_view_.get(), GetIndexOf(placeholder).value());
++    location_bar_view_->SetBoundsRect(placeholder->bounds());
++    // Leave visibility to the layout manager. Hiding it explicitly here
++    // would exclude it from future layouts when the rail expands.
++    sidebar_address_placeholder_ = nullptr;
++    RemoveChildViewT(placeholder);
++  }
++  InvalidateLayout();
++}
++
+ void ToolbarView::SetSidebarCaptionExclusion(int leading_width,
+                                              int trailing_width,
+                                              int height) {
+@@ -2465,9 +2499,12 @@
+   }
+
+   // Row 2: Full-width URL bar.
+-  if (is_eligible(location_bar_view_)) {
++  views::View* address = sidebar_address_placeholder_
++                             ? sidebar_address_placeholder_.get()
++                             : location_bar_view_.get();
++  if (is_eligible(address)) {
+     const int bar_w = std::max(0, width - 2 * h_pad);
+-    place(location_bar_view_, gfx::Rect(h_pad, y, bar_w, location_bar_height),
++    place(address, gfx::Rect(h_pad, y, bar_w, location_bar_height),
+           /*visible=*/bar_w > 0);
+     y += location_bar_height + row_gap;
+   }
+--- a/chrome/browser/ui/views/toolbar/toolbar_view.h
++++ b/chrome/browser/ui/views/toolbar/toolbar_view.h
+@@ -200,6 +200,9 @@
+   // Returns whether the Helium Sidebar (single-toolbar) layout is active.
+   bool IsSidebarLayout() const;
+
++  // Move the native editor to the overlay, or back to its original slot.
++  void SetSidebarOmniboxOverlay(views::View* overlay);
++
+   // Sets window caption exclusion dimensions reserved inside the sidebar
+   // toolbar (e.g. macOS traffic lights when left-aligned).
+   void SetSidebarCaptionExclusion(int leading_width,
+@@ -464,6 +467,7 @@
+   raw_ptr<SplitTabsToolbarButton> split_tabs_ = nullptr;
+   raw_ptr<CustomTabBarView> custom_tab_bar_ = nullptr;
+   raw_ptr<LocationBarView> location_bar_view_ = nullptr;
++  raw_ptr<views::View> sidebar_address_placeholder_ = nullptr;
+
+   // An alias for `location_bar_view_` or `toolbar_webview_->GetLocationBar()`.
+   raw_ptr<LocationBar> location_bar_ = nullptr;
