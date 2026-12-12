@@ -90,17 +90,19 @@
  
 --- a/chrome/browser/ui/layout_constants.cc
 +++ b/chrome/browser/ui/layout_constants.cc
-@@ -42,6 +42,9 @@
-   switch (constant) {
-     case LayoutConstant::kHeliumBasePadding:
-       return spacious ? 4 : 3;
-+    case LayoutConstant::kSidebarHeaderHeight:
-+      return GetLayoutConstant(LayoutConstant::kToolbarButtonHeight) +
-+             GetLayoutInsets(TOOLBAR_INTERIOR_MARGIN).height();
-     case LayoutConstant::kAppMenuProfileRowAvatarIconSize:
-       return 24;
-     case LayoutConstant::kAppMenuMaximumCharacterLength:
-@@ -325,5 +328,5 @@
+@@ -317,6 +317,11 @@
+   NOTREACHED();
+ }
+
++int GetSidebarHeaderHeight() {
++  return GetLayoutConstant(LayoutConstant::kToolbarButtonHeight) +
++         GetLayoutInsets(TOOLBAR_INTERIOR_MARGIN).height();
++}
++
+ int GetVerticalTabStripCollapsedWidth() {
+   // A collapsed tab at its minimum width, plus the tab strip padding.
+   return GetLayoutConstant(LayoutConstant::kVerticalTabMinWidth) +
+@@ -325,5 +330,5 @@
  }
  
  int GetVerticalTabStripDefaultUncollapsedWidth() {
@@ -109,17 +111,7 @@
  }
 --- a/chrome/browser/ui/layout_constants.h
 +++ b/chrome/browser/ui/layout_constants.h
-@@ -13,6 +13,9 @@
-   // The base padding used in Helium UI.
-   kHeliumBasePadding,
-
-+  // The navigation row that shares the window titlebar in Sidebar layout.
-+  kSidebarHeaderHeight,
-+
-   // The size of the avatar icon in the profile row of the app menu.
-   kAppMenuProfileRowAvatarIconSize,
-
-@@ -370,6 +373,9 @@
+@@ -370,6 +370,9 @@
    VERTICAL_TAB_STRIP_BOTTOM_BUTTON_COLLAPSED,
  };
 
@@ -129,6 +121,16 @@
  // Layout constants for the split tabs button status indicator.
  inline constexpr int kSplitTabsStatusIndicatorWidth = 14;
  inline constexpr int kSplitTabsStatusIndicatorHeight = 2;
+@@ -399,6 +402,9 @@
+
+ gfx::Insets GetLayoutInsets(LayoutInset inset);
+
++// Height of the navigation row shared with the window titlebar in Sidebar.
++int GetSidebarHeaderHeight();
++
+ // Returns the width of the collapsed vertical tab strip.
+ int GetVerticalTabStripCollapsedWidth();
+
 --- a/chrome/browser/ui/navigator/browser_navigator.cc
 +++ b/chrome/browser/ui/navigator/browser_navigator.cc
 @@ -229,9 +229,9 @@
@@ -334,14 +336,13 @@
    helium_fullscreen_controls_host_->SetVisible(
        (in_tab_strip ? browser_view->GetTabStripVisible()
                      : browser_view->IsToolbarVisible()) &&
-@@ -589,6 +611,14 @@
+@@ -589,6 +611,13 @@
    }
    // LINT.ThenChange(//chrome/browser/ui/views/frame/immersive_mode_controller_mac.mm:MacTabStripInsets)
 
 +  if (GetBrowserView()->ShouldDrawSidebarToolbar()) {
 +    // Match AppKit's titlebar center for both layout and hosted controls.
-+    const float header =
-+        GetLayoutConstant(LayoutConstant::kSidebarHeaderHeight);
++    const float header = GetSidebarHeaderHeight();
 +    result.bounds.set_y((header - result.bounds.height()) / 2);
 +    result.margins.set_bottom(result.bounds.y());
 +  }
@@ -408,15 +409,14 @@
 
 --- a/chrome/browser/ui/views/frame/browser_native_widget_mac.mm
 +++ b/chrome/browser/ui/views/frame/browser_native_widget_mac.mm
-@@ -230,6 +230,13 @@
+@@ -230,6 +230,12 @@
    if (browser_view_ && browser_view_->browser_widget() &&
        browser_view_->browser_widget()->GetFrameView()) {
      *override_titlebar_height = true;
 +    // AppKit centers the traffic lights in this height. The sidebar toolbar's
 +    // minimum size measures a collapsed rail and changes as buttons hide.
 +    if (browser_view_->ShouldDrawSidebarToolbar()) {
-+      *titlebar_height =
-+          GetLayoutConstant(LayoutConstant::kSidebarHeaderHeight);
++      *titlebar_height = GetSidebarHeaderHeight();
 +      return;
 +    }
      const auto top_element_info = browser_view_->GetFrameElementInfo();
@@ -1648,7 +1648,7 @@
    UpdateVerticalTabsCollapseButton();
    UpdateDynamicNewTabButton();
  
-@@ -2235,6 +2277,346 @@
+@@ -2235,6 +2277,345 @@
    return controller && controller->IsVerticalLayout();
  }
  
@@ -1766,8 +1766,7 @@
 +  const bool has_caption_exclusion =
 +      sidebar_leading_caption_exclusion_ > 0 ||
 +      sidebar_trailing_caption_exclusion_ > 0;
-+  const int header_height =
-+      GetLayoutConstant(LayoutConstant::kSidebarHeaderHeight);
++  const int header_height = GetSidebarHeaderHeight();
 +  int y = (header_height - row_height) / 2;
 +
 +  const int row1_left = std::max(h_pad, sidebar_leading_caption_exclusion_);
@@ -1995,7 +1994,7 @@
  bool ToolbarView::IsVerticalTabsRightAligned() const {
    auto* controller =
        tabs::VerticalTabStripStateController::From(browser_view_->browser());
-@@ -2256,7 +2638,8 @@
+@@ -2256,7 +2637,8 @@
        tabs::VerticalTabStripStateController::From(browser_view_->browser());
    const bool zen_hide = browser_view_->IsZenModeEnabledForLayout() &&
                          !browser_view_->IsZenModeSideChromePinned();
@@ -2005,7 +2004,7 @@
                             show_vertical_tabs_collapse_button_.GetValue() &&
                             !zen_hide;
    // Let overflow layout decide whether the eligible button fits.
-@@ -2426,6 +2809,9 @@
+@@ -2426,6 +2808,9 @@
    // anchoring bubbles to a non-drawn view (e.g. on Ozone/Wayland) and always
    // return a valid view anchor by falling back to the contents view.
    if (anchor_not_drawn && browser_view_) {
@@ -2015,7 +2014,7 @@
      auto* top_container = browser_view_->top_container();
      CHECK(top_container);
      return views::BubbleAnchor(top_container);
-@@ -2570,7 +2956,7 @@
+@@ -2570,7 +2955,7 @@
  
  void ToolbarView::UpdateLocationBarCentering() {
    if (display_mode_ != DisplayMode::kNormal || !layout_manager_ ||
@@ -2024,7 +2023,7 @@
      return;
    }
  
-@@ -2586,7 +2972,8 @@
+@@ -2586,7 +2971,8 @@
  
  gfx::Rect ToolbarView::GetCenteredLocationBarBounds(gfx::Rect bounds,
                                                      int toolbar_width) const {
