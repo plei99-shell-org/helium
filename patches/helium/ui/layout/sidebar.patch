@@ -90,13 +90,45 @@
  
 --- a/chrome/browser/ui/layout_constants.cc
 +++ b/chrome/browser/ui/layout_constants.cc
-@@ -325,5 +325,5 @@
+@@ -42,6 +42,9 @@
+   switch (constant) {
+     case LayoutConstant::kHeliumBasePadding:
+       return spacious ? 4 : 3;
++    case LayoutConstant::kSidebarHeaderHeight:
++      return GetLayoutConstant(LayoutConstant::kToolbarButtonHeight) +
++             GetLayoutInsets(TOOLBAR_INTERIOR_MARGIN).height();
+     case LayoutConstant::kAppMenuProfileRowAvatarIconSize:
+       return 24;
+     case LayoutConstant::kAppMenuMaximumCharacterLength:
+@@ -325,5 +328,5 @@
  }
  
  int GetVerticalTabStripDefaultUncollapsedWidth() {
 -  return IsSpaciousUiDensity() ? 220 : 200;
 +  return IsSpaciousUiDensity() ? 256 : 244;
  }
+--- a/chrome/browser/ui/layout_constants.h
++++ b/chrome/browser/ui/layout_constants.h
+@@ -13,6 +13,9 @@
+   // The base padding used in Helium UI.
+   kHeliumBasePadding,
+
++  // The navigation row that shares the window titlebar in Sidebar layout.
++  kSidebarHeaderHeight,
++
+   // The size of the avatar icon in the profile row of the app menu.
+   kAppMenuProfileRowAvatarIconSize,
+
+@@ -370,6 +373,9 @@
+   VERTICAL_TAB_STRIP_BOTTOM_BUTTON_COLLAPSED,
+ };
+
++// Clearance between the window controls and the first sidebar button.
++inline constexpr int kSidebarCaptionGap = 8;
++
+ // Layout constants for the split tabs button status indicator.
+ inline constexpr int kSplitTabsStatusIndicatorWidth = 14;
+ inline constexpr int kSplitTabsStatusIndicatorHeight = 2;
 --- a/chrome/browser/ui/navigator/browser_navigator.cc
 +++ b/chrome/browser/ui/navigator/browser_navigator.cc
 @@ -229,9 +229,9 @@
@@ -243,7 +275,22 @@
  #import "chrome/browser/ui/views/helium/fullscreen_window_controls_mac.h"
  #include "chrome/browser/ui/views/helium/native_frame_materials.h"
  #include "chrome/browser/ui/views/tabs/tab_strip.h"
-@@ -436,22 +437,34 @@
+@@ -377,6 +378,14 @@
+
+ void BrowserFrameViewMac::SetCaptionButtonsOpacity(float opacity) {
+   helium_fullscreen_controls_.alphaValue = opacity;
++  // Windowed controls stay fixed while the sidebar slides. Fade them only
++  // within the reserved gap so the navigation buttons never cross them.
++  const auto* browser_view = GetBrowserView();
++  if (opacity > 0 && opacity < 1 && !browser_view->IsFullscreen() &&
++      browser_view->HasSidebarCaptionButtons()) {
++    const float remaining = (1 - opacity) * browser_view->toolbar()->width();
++    opacity = std::clamp(1 - remaining / kSidebarCaptionGap, 0.f, opacity);
++  }
+   NSWindow* window = GetWidget()->GetNativeWindow().GetNativeNSWindow();
+   if (!window) {
+     return;
+@@ -436,22 +445,35 @@
    const auto* controller =
        HeliumLayoutStateController::From(browser_view->browser());
    const bool in_tab_strip = !controller || controller->IsClassicLayout();
@@ -251,14 +298,12 @@
 -                                  ? static_cast<views::View*>(
 -                                        browser_view->tab_strip_view())
 -                                  : browser_view->toolbar();
-+  const bool is_sidebar = controller && controller->IsSidebarLayout();
-+  const bool in_sidebar =
-+      is_sidebar && !browser_view->IsVerticalTabStripRightAligned();
-+  const bool sidebar_right =
-+      is_sidebar && browser_view->IsVerticalTabStripRightAligned();
++  const bool in_sidebar = browser_view->HasSidebarCaptionButtons();
++  const bool in_top_container =
++      browser_view->ShouldDrawSidebarToolbar() && !in_sidebar;
 +  views::View* controls_row =
 +      in_tab_strip ? static_cast<views::View*>(browser_view->tab_strip_view())
-+      : sidebar_right
++      : in_top_container
 +          ? static_cast<views::View*>(browser_view->top_container())
 +          : browser_view->toolbar();
    if (!controls_row) {
@@ -274,7 +319,10 @@
    gfx::Rect bounds = caption;
 -  bounds.Offset(0, row_bounds.y());
 +  if (in_sidebar) {
-+    bounds.Offset(row_bounds.x(), row_bounds.y());
++    const int offset = CaptionButtonsOnLeadingEdge()
++                           ? row_bounds.x()
++                           : row_bounds.right() - width();
++    bounds.Offset(offset, row_bounds.y());
 +  } else {
 +    bounds.Offset(0, row_bounds.y());
 +  }
@@ -286,9 +334,97 @@
    helium_fullscreen_controls_host_->SetVisible(
        (in_tab_strip ? browser_view->GetTabStripVisible()
                      : browser_view->IsToolbarVisible()) &&
+@@ -589,6 +611,14 @@
+   }
+   // LINT.ThenChange(//chrome/browser/ui/views/frame/immersive_mode_controller_mac.mm:MacTabStripInsets)
+
++  if (GetBrowserView()->ShouldDrawSidebarToolbar()) {
++    // Match AppKit's titlebar center for both layout and hosted controls.
++    const float header =
++        GetLayoutConstant(LayoutConstant::kSidebarHeaderHeight);
++    result.bounds.set_y((header - result.bounds.height()) / 2);
++    result.margins.set_bottom(result.bounds.y());
++  }
++
+   // Mirror for when caption buttons are on the "wrong" side.
+   if (!CaptionButtonsOnLeadingEdge()) {
+     result.bounds.set_x(width() - (result.bounds.x() + result.bounds.width()));
+--- a/chrome/browser/ui/views/frame/browser_frame_view_mac_browsertest.mm
++++ b/chrome/browser/ui/views/frame/browser_frame_view_mac_browsertest.mm
+@@ -186,6 +186,54 @@
+   EXPECT_TRUE(frame_view_test_api.needs_layout());
+ }
+
++using SidebarWindowControlsMacTest = InProcessBrowserTest;
++
++IN_PROC_BROWSER_TEST_F(SidebarWindowControlsMacTest, AlignWithNavigation) {
++  BrowserView* view = BrowserView::GetBrowserViewForBrowser(browser());
++  ASSERT_TRUE(view->ShouldDrawSidebarToolbar());
++  auto* sidebar = view->vertical_tab_strip_region_view_for_testing();
++  ASSERT_TRUE(sidebar);
++  NSWindow* window = view->GetNativeWindow().GetNativeNSWindow();
++  ASSERT_TRUE(window);
++  PrefService* prefs = browser()->GetProfile()->GetPrefs();
++
++  struct Mode {
++    bool frameless;
++    bool pinned;
++  };
++  for (const auto mode :
++       {Mode{false, false}, Mode{true, false}, Mode{true, true}}) {
++    SCOPED_TRACE(testing::Message() << "frameless=" << mode.frameless
++                                    << " pinned=" << mode.pinned);
++    prefs->SetBoolean(prefs::kHeliumZenMode, mode.frameless);
++    prefs->SetBoolean(prefs::kHeliumZenModeSidebarPinned, mode.pinned);
++    view->SetFocusToLocationBar(/*is_user_initiated=*/true);
++    view->GetWidget()->LayoutRootViewIfNecessary();
++    [window.contentView.superview layoutSubtreeIfNeeded];
++
++    auto* back = view->GetViewByID(VIEW_ID_BACK_BUTTON);
++    ASSERT_TRUE(back && back->IsDrawn());
++    gfx::Point nav = back->GetLocalBounds().CenterPoint();
++    views::View::ConvertPointToWidget(back, &nav);
++    gfx::Point origin;
++    views::View::ConvertPointToWidget(sidebar, &origin);
++    EXPECT_EQ(origin, gfx::Point());
++
++    for (NSWindowButton type :
++         {NSWindowCloseButton, NSWindowMiniaturizeButton, NSWindowZoomButton}) {
++      NSButton* button = [window standardWindowButton:type];
++      ASSERT_TRUE(button);
++      EXPECT_FALSE(button.hidden);
++      EXPECT_EQ(button.alphaValue, 1);
++      const NSRect bounds = [button convertRect:button.bounds toView:nil];
++      EXPECT_NEAR(NSHeight(window.frame) - NSMidY(bounds), nav.y(), 1);
++      EXPECT_GT(NSMinX(bounds), origin.x());
++      EXPECT_LT(NSMaxX(bounds), origin.x() + sidebar->width());
++      EXPECT_LT(NSMaxX(bounds), nav.x() - back->width() / 2);
++    }
++  }
++}
++
+ class VerticalTabStripDoubleClickMacTest
+     : public VerticalTabsBrowserTestMixin<InProcessBrowserTest> {};
+
+--- a/chrome/browser/ui/views/frame/browser_native_widget_mac.mm
++++ b/chrome/browser/ui/views/frame/browser_native_widget_mac.mm
+@@ -230,6 +230,13 @@
+   if (browser_view_ && browser_view_->browser_widget() &&
+       browser_view_->browser_widget()->GetFrameView()) {
+     *override_titlebar_height = true;
++    // AppKit centers the traffic lights in this height. The sidebar toolbar's
++    // minimum size measures a collapsed rail and changes as buttons hide.
++    if (browser_view_->ShouldDrawSidebarToolbar()) {
++      *titlebar_height =
++          GetLayoutConstant(LayoutConstant::kSidebarHeaderHeight);
++      return;
++    }
+     const auto top_element_info = browser_view_->GetFrameElementInfo();
+
+     *titlebar_height =
 --- a/chrome/browser/ui/views/frame/browser_view.cc
 +++ b/chrome/browser/ui/views/frame/browser_view.cc
-@@ -1661,6 +1661,12 @@
+@@ -1661,6 +1661,20 @@
    return controller && controller->IsCompactLayout() && GetIsNormalType();
  }
  
@@ -298,10 +434,18 @@
 +         toolbar_ && vertical_tab_strip_region_view_;
 +}
 +
++bool BrowserView::HasSidebarCaptionButtons() const {
++  const auto* frame = GetFrameView();
++  return ShouldDrawSidebarToolbar() && frame &&
++         (IsVerticalTabStripRightAligned()
++              ? frame->CaptionButtonsOnTrailingEdge()
++              : frame->CaptionButtonsOnLeadingEdge());
++}
++
  bool BrowserView::IsVerticalTabStripCollapsed() const {
    if (auto* const controller =
            tabs::VerticalTabStripStateController::From(browser_)) {
-@@ -1815,6 +1821,11 @@
+@@ -1815,6 +1829,11 @@
      return;
    }
  
@@ -313,7 +457,15 @@
    const bool was_pinned = IsZenModeTopChromePinned();
    browser_->GetProfile()->GetPrefs()->SetBoolean(
        prefs::kHeliumZenModeTopChromePinned, !was_pinned);
-@@ -1895,10 +1906,30 @@
+@@ -1857,6 +1876,7 @@
+   if (vertical_initialized == should_be_vertical) {
+     // Mode is unchanged; just re-layout so alignment-dependent views update.
+     UpdateZenCollapseButtonVisibility();
++    UpdateCaptionButtonsOpacity();
+     vertical_tab_strip_region_view_->InvalidateLayout();
+     InvalidateLayout();
+     return;
+@@ -1895,11 +1915,32 @@
      horizontal_tab_strip_region_view_->DestroyLayer();
    }
  
@@ -342,24 +494,43 @@
 +  }
 +
    UpdateZenModeState();
++  UpdateCaptionButtonsOpacity();
    UpdateTabSearchBubbleHost();
    InvalidateLayout();
-@@ -2105,8 +2136,12 @@
+ }
+@@ -1931,6 +1972,7 @@
+     multi_contents_view_->MaybeUpdateContentsBorderAndOverlay();
+   }
+   UpdateZenCollapseButtonVisibility();
++  UpdateCaptionButtonsOpacity();
+   InvalidateLayout();
+ }
+
+@@ -2105,14 +2147,17 @@
    const std::optional<gfx::Point> previous_cursor = zen_last_cursor_;
    zen_last_cursor_ = cursor;
  
 -  const bool in_top_trigger = IsPointInZenTopTrigger(cursor);
 -  const bool in_top_chrome = IsPointInZenTopChromeBounds(cursor);
-+  const bool sidebar_without_top_chrome =
-+      ShouldDrawSidebarToolbar() && !IsBookmarkBarVisible();
-+  const bool in_top_trigger =
-+      !sidebar_without_top_chrome && IsPointInZenTopTrigger(cursor);
-+  const bool in_top_chrome =
-+      !sidebar_without_top_chrome && IsPointInZenTopChromeBounds(cursor);
-   const bool reveal_top = in_top_trigger || in_top_chrome;
- 
-   // Top bar takes precedence: don't reveal side chrome when the cursor
-@@ -2149,35 +2184,48 @@
+-  const bool reveal_top = in_top_trigger || in_top_chrome;
+-
+-  // Top bar takes precedence: don't reveal side chrome when the cursor
+-  // is in the top trigger zone or over the revealed top chrome.
+   const bool in_side_trigger = IsPointInZenSideTrigger(cursor);
+   const bool in_side_chrome = IsPointInZenSideChromeBounds(cursor);
++  // The sidebar owns its top corner, even with the bookmarks bar visible.
++  // On the opposite edge, keep the titlebar reachable without bookmarks.
++  const bool sidebar = ShouldDrawSidebarToolbar();
++  const bool has_top_chrome =
++      !sidebar || IsBookmarkBarVisible() || !HasSidebarCaptionButtons();
++  const bool reveal_top =
++      has_top_chrome && !(sidebar && (in_side_trigger || in_side_chrome)) &&
++      (IsPointInZenTopTrigger(cursor) || IsPointInZenTopChromeBounds(cursor));
++
+   const bool moving_out_through_side_gap =
+       previous_cursor && IsLeavingZenSideGap(*previous_cursor, cursor);
+   const bool reveal_side =
+@@ -2149,35 +2194,48 @@
      reveal_top = true;
    }
  
@@ -416,7 +587,7 @@
          toolbar_->AbortToolbarContainerAnimationsForZenReveal();
        }
      }
-@@ -2188,6 +2236,9 @@
+@@ -2188,12 +2246,24 @@
    if (reveal_side) {
      if (!zen_side_chrome_animation_.IsShowing()) {
        zen_side_chrome_animation_.Show();
@@ -426,10 +597,32 @@
      }
    } else if (zen_side_chrome_animation_.IsShowing()) {
      zen_side_chrome_animation_.Hide();
-@@ -2209,6 +2260,24 @@
-   DeprecatedLayoutImmediately();
+   }
  }
  
++void BrowserView::UpdateCaptionButtonsOpacity() {
++  if (auto* frame = GetFrameView()) {
++    const float opacity = HasSidebarCaptionButtons()
++                              ? GetSideChromeRevealRatio()
++                              : GetTopChromeRevealRatio();
++    frame->SetCaptionButtonsOpacity(opacity);
++  }
++}
++
+ void BrowserView::RevealZenModeTopChromeImmediately() {
+   zen_top_chrome_animation_.Reset(1);
+   if (vertical_tab_strip_region_view_) {
+@@ -2202,9 +2272,21 @@
+   if (multi_contents_view_) {
+     multi_contents_view_->MaybeUpdateBorderForZenReveal();
+   }
+-  if (auto* frame_view = GetFrameView()) {
+-    frame_view->SetCaptionButtonsOpacity(1.0f);
++  UpdateCaptionButtonsOpacity();
++  InvalidateLayout();
++  DeprecatedLayoutImmediately();
++}
++
 +void BrowserView::RevealZenModeSideChromeImmediately() {
 +  zen_side_chrome_animation_.Reset(1);
 +  if (auto* vts_controller =
@@ -438,20 +631,12 @@
 +    vts_controller->RequestCollapse(false);
 +    BrowserAnimationController::From(browser_)->Reset(
 +        TabStripAnimations::kVerticalTabStrip);
-+  }
-+  if (ShouldDrawSidebarToolbar() && !IsVerticalTabStripRightAligned()) {
-+    if (auto* frame_view = GetFrameView()) {
-+      frame_view->SetCaptionButtonsOpacity(1.0f);
-+    }
-+  }
-+  InvalidateLayout();
-+  DeprecatedLayoutImmediately();
-+}
-+
- bool BrowserView::IsZenModeEnabled() const {
-   auto* controller = HeliumLayoutStateController::From(browser_);
-   bool allow_fullscreen = false;
-@@ -2306,9 +2375,30 @@
+   }
++  UpdateCaptionButtonsOpacity();
+   InvalidateLayout();
+   DeprecatedLayoutImmediately();
+ }
+@@ -2306,9 +2388,30 @@
    return false;
  }
  
@@ -483,7 +668,7 @@
    }
  }
  
-@@ -3162,6 +3252,21 @@
+@@ -3162,6 +3265,21 @@
      return;
    }
  #endif
@@ -505,7 +690,7 @@
    if (!IsLocationBarVisible()) {
      return;
    }
-@@ -3169,7 +3274,7 @@
+@@ -3169,7 +3287,7 @@
    // In zen mode, snap the toolbar to fully shown so the omnibox is visible
    // and can receive focus.  A synchronous layout is required so the toolbar
    // has non-zero height before FocusLocation runs.
@@ -514,7 +699,7 @@
      RevealZenModeTopChromeImmediately();
    }
  
-@@ -5551,7 +5656,7 @@
+@@ -5551,7 +5669,7 @@
  
    // The empty spaces in toolbar should allow mouse events to fall
    // through to the caption area.
@@ -523,7 +708,7 @@
      gfx::Point test_point(point);
      if (ConvertedHitTest(parent(), toolbar_, &test_point)) {
        if (toolbar_->IsPositionInWindowCaption(test_point)) {
-@@ -5693,12 +5798,14 @@
+@@ -5693,12 +5811,14 @@
    // cause the window controls not to work. So we return HTNOWHERE so that the
    // caller will hit-test the window controls before finally falling back to
    // HTCAPTION.
@@ -544,7 +729,18 @@
    }
  
    // If the point is somewhere else, delegate to the default implementation.
-@@ -6431,7 +6538,7 @@
+@@ -6160,9 +6280,7 @@
+   // Theme changes may recreate caption buttons, resetting their opacity.
+   // Reapply zen mode state so buttons stay hidden during zen mode.
+   if (zen_mode_enabled_) {
+-    if (auto* frame_view = GetFrameView()) {
+-      frame_view->SetCaptionButtonsOpacity(GetTopChromeRevealRatio());
+-    }
++    UpdateCaptionButtonsOpacity();
+   }
+ }
+
+@@ -6431,7 +6549,7 @@
  }
  
  int BrowserView::GetClientAreaTop() {
@@ -553,45 +749,41 @@
      return 0;
    }
    views::View* top_view = toolbar_;
-@@ -7107,12 +7214,16 @@
+@@ -7107,14 +7225,7 @@
        multi_contents_view_->MaybeUpdateBorderForZenReveal();
      }
      InvalidateLayout();
 -    if (top_chrome_animation) {
-+    const bool caption_follows_side =
-+        ShouldDrawSidebarToolbar() && !IsVerticalTabStripRightAligned();
-+    if (caption_follows_side ? !top_chrome_animation : top_chrome_animation) {
-       if (auto* frame_view = GetFrameView()) {
+-      if (auto* frame_view = GetFrameView()) {
 -        // Fade caption buttons with the toolbar.  The toolbar still reserves
 -        // their space via exclusion areas since the buttons remain visible to
 -        // the layout system (only their rendering opacity is changed).
 -        frame_view->SetCaptionButtonsOpacity(GetTopChromeRevealRatio());
-+        // Fade caption buttons with the chrome that hosts them. The host still
-+        // reserves their space via exclusion areas since the buttons remain
-+        // visible to the layout system (only their opacity is changed).
-+        frame_view->SetCaptionButtonsOpacity(
-+            caption_follows_side ? GetSideChromeRevealRatio()
-+                                 : GetTopChromeRevealRatio());
-       }
-     }
+-      }
+-    }
++    UpdateCaptionButtonsOpacity();
    }
+ }
+
 --- a/chrome/browser/ui/views/frame/browser_view.h
 +++ b/chrome/browser/ui/views/frame/browser_view.h
-@@ -377,6 +377,9 @@
+@@ -377,6 +377,10 @@
    // Returns whether tabs should be shown in the toolbar.
    bool ShouldDrawToolbarTabStrip() const;
  
 +  // Returns whether the toolbar is hosted inside the vertical sidebar.
 +  bool ShouldDrawSidebarToolbar() const;
++  bool HasSidebarCaptionButtons() const;
 +
    // Returns whether or not strokes should be drawn around and under the tabs.
    bool ShouldDrawTabStrokes() const;
  
-@@ -979,12 +982,14 @@
+@@ -979,12 +983,15 @@
    void UpdateZenModeRevealFromCursor();
    void UpdateZenModeReveal(bool reveal_top, bool reveal_side);
    void RevealZenModeTopChromeImmediately();
 +  void RevealZenModeSideChromeImmediately();
++  void UpdateCaptionButtonsOpacity();
    bool IsZenModeEnabled() const;
    bool IsPointInZenTopTrigger(const gfx::Point& point) const;
    bool IsPointInZenSideTrigger(const gfx::Point& point) const;
@@ -638,18 +830,18 @@
    ZenModeLayoutState state;
    state.enabled = delegate.IsZenModeEnabledForLayout();
    state.floating_vertical_tab_strip = state.enabled &&
-@@ -147,6 +148,10 @@
+@@ -142,7 +143,9 @@
+   state.top_chrome_ratio = delegate.GetTopChromeRevealRatio();
+   state.side_chrome_ratio = delegate.GetSideChromeRevealRatio();
+
+-  if (!state.floating_vertical_tab_strip) {
++  // A sidebar hosts the titlebar. Keep it flush with the window even when
++  // it slides over the page, so native controls stay inside its first row.
++  if (!state.floating_vertical_tab_strip || sidebar_layout) {
+     return state;
    }
  
-   state.vertical_tab_strip_padding = kZenModeVTSPadding;
-+  if (sidebar_layout) {
-+    state.vertical_tab_strip_top_padding = state.vertical_tab_strip_padding;
-+    return state;
-+  }
-   const int revealed_top_padding =
-       std::max(0, GetGenericFrameRadius() -
-                       GetLayoutConstant(LayoutConstant::kHeliumBasePadding));
-@@ -501,20 +506,25 @@
+@@ -501,20 +504,25 @@
        return std::make_pair(gfx::Size(), result);
      }
      case TabStripType::kVertical: {
@@ -684,7 +876,7 @@
        } else {
          result.set_width(std::max(
              result.width(),
-@@ -553,7 +563,10 @@
+@@ -553,7 +561,10 @@
    layout.min_content_width = kContentsContainerMinimumWidth;
  
    // Get information about the vertical tabstrip, if present.
@@ -696,7 +888,7 @@
    int min_vertical_tab_strip_width = 0;
    int preferred_vertical_tab_strip_width = 0;
    if (layout_data_->tab_strip_type == TabStripType::kVertical) {
-@@ -594,9 +607,11 @@
+@@ -594,9 +605,11 @@
        // Subtract everything that must go to the right of the vertical tabstrip
        // from the available width.
        const int remainder =
@@ -711,7 +903,7 @@
        preferred_vertical_tab_strip_width =
            std::max(min_vertical_tab_strip_width,
                     std::min(remainder, preferred_vertical_tab_strip_width));
-@@ -800,10 +815,14 @@
+@@ -800,10 +813,14 @@
  
  gfx::Size BrowserViewTabbedLayoutImpl::GetMinimumMainAreaSize(
      const BrowserLayoutParams& params) const {
@@ -729,7 +921,7 @@
      toolbar_size.Enlarge(GetExclusionWidth(params), 0);
    }
    const gfx::Size bookmark_bar_size =
-@@ -878,6 +897,12 @@
+@@ -878,6 +895,12 @@
  
  int BrowserViewTabbedLayoutImpl::GetCollapsedVerticalTabStripRelativeTop()
      const {
@@ -742,7 +934,7 @@
    // When the top container isn't in the browser view, the exclusion won't apply
    // and the tabstrip goes all the way to the top.
    if (!IsParentedTo(views().top_container, views().browser_view)) {
-@@ -956,8 +981,11 @@
+@@ -956,8 +979,11 @@
        IsDynamicTabStrip(layout_data_->tab_strip_type);
    const bool show_dynamic_tab_strip =
        ShowDynamicTabStrip(layout_data_->tab_strip_type);
@@ -755,7 +947,7 @@
    std::optional<int> dynamic_tab_strip_top;
    const HorizontalLayout& horizontal_layout = layout_data_->horizontal_layout;
    const bool infobar_visible = delegate().IsInfobarVisible();
-@@ -1131,9 +1159,10 @@
+@@ -1131,9 +1157,10 @@
              vertical_tab_strip_animation.is_expanding_or_collapsing();
          clip_content_for_animation =
              clip_content_for_animation || vertical_tab_strip_resize_animation;
@@ -769,7 +961,20 @@
        } else {
          InsetHorizontal(unclipped_contents_region,
                          horizontal_layout.vertical_tab_strip_width,
-@@ -1442,17 +1471,25 @@
+@@ -1230,9 +1257,9 @@
+
+     // The floating VTS offset only accounts for toolbar height, but the
+     // top container may be taller (e.g. bookmarks bar, zen border strip).
+-    // Ensure the floating VTS starts below the full top container.
+-    if (zen.floating_vertical_tab_strip && zen.TopChromeVisible() &&
+-        top_container_layout.bounds.height() > 0) {
++    // The sidebar overlays bookmarks so its titlebar stays at the window edge.
++    if (zen.floating_vertical_tab_strip && !is_sidebar_layout &&
++        zen.TopChromeVisible() && top_container_layout.bounds.height() > 0) {
+       auto it = layout.children.find(views().vertical_tab_strip_region_view);
+       if (it != layout.children.end()) {
+         const int tc_bottom = top_container_layout.bounds.bottom();
+@@ -1442,17 +1469,25 @@
    // especially obvious in split view, where turning the separator off provides
    // the required top padding.
    const auto& separator_info = layout_data_->separator_info;
@@ -797,7 +1002,25 @@
              ? MultiContentsView::kSplitViewContentInset
              : zen.enabled
                    ? ScaleExtent(MultiContentsView::kSplitViewContentInset,
-@@ -1609,7 +1646,9 @@
+@@ -1597,11 +1632,14 @@
+     using FloatingStyle = VerticalTabStripRegionView::FloatingStyle;
+     FloatingStyle floating_style = FloatingStyle::kNone;
+     int floating_corner_radius = GetGenericFrameRadius();
++    const auto attached_style = vertical_right_aligned
++                                    ? FloatingStyle::kAttachedTrailing
++                                    : FloatingStyle::kAttachedLeading;
+     if (zen.floating_vertical_tab_strip) {
+-      floating_style = FloatingStyle::kDetached;
++      floating_style =
++          is_sidebar_layout ? attached_style : FloatingStyle::kDetached;
+     } else if (vertical_tab_strip_animation.expand_on_hover_width > 0.0) {
+-      floating_style = vertical_right_aligned ? FloatingStyle::kAttachedTrailing
+-                                              : FloatingStyle::kAttachedLeading;
++      floating_style = attached_style;
+       // Square off the corners as the strip reaches its collapsed width, so
+       // they never uncover the page's own rounded corners.
+       floating_corner_radius = std::clamp(
+@@ -1609,7 +1647,9 @@
            0, floating_corner_radius);
      }
      // Zen mode can hide the toolbar, leaving nothing above the strip to join.
@@ -808,7 +1031,7 @@
      views().vertical_tab_strip_region_view->SetFloatingStyleForLayout(
          floating_style, floating_corner_radius, below_toolbar);
    }
-@@ -1650,8 +1689,11 @@
+@@ -1650,8 +1690,11 @@
        IsDynamicTabStrip(layout_data_->tab_strip_type);
    const bool show_dynamic_tab_strip =
        ShowDynamicTabStrip(layout_data_->tab_strip_type);
@@ -821,7 +1044,7 @@
  
    if (IsParentedTo(views().horizontal_tab_strip_region_view,
                     views().top_container)) {
-@@ -1715,6 +1757,24 @@
+@@ -1715,6 +1758,24 @@
                      zen.top_chrome_ratio));
    }
  
@@ -846,7 +1069,7 @@
    // Lay out the bookmarks bar if one is present.
    const bool bookmarks_visible = delegate().IsBookmarkBarVisible();
    if (IsParentedTo(views().bookmark_bar, views().top_container)) {
-@@ -1814,10 +1874,12 @@
+@@ -1814,10 +1875,12 @@
    // parented to the `top_container()` and the frame header is not visible.
    // In these cases, the top container's background color should match the
    // frame color to ensure visual consistency.
@@ -863,7 +1086,7 @@
      background->SetPrimaryColor(ui::kColorFrameActive);
    } else {
      background->SetPrimaryColor(CustomCornersBackground::ToolbarTheme());
-@@ -1845,6 +1907,32 @@
+@@ -1845,6 +1908,32 @@
    layout_data_ = std::make_unique<TransientLayoutData>(params);
    layout_data_->window_state = delegate().GetBrowserWindowState();
    layout_data_->tab_strip_type = delegate().GetTabStripType();
@@ -878,14 +1101,14 @@
 +      if (!right_aligned && params.leading_exclusion.content.width() > 0.0f) {
 +        const int content_w =
 +            base::ClampCeil(params.leading_exclusion.content.width());
-+        leading_w = content_w + 8;
++        leading_w = content_w + kSidebarCaptionGap;
 +        caption_h = base::ClampCeil(params.leading_exclusion.content.height());
 +        collapsed_min_w = content_w + 10;
 +      } else if (right_aligned &&
 +                 params.trailing_exclusion.content.width() > 0.0f) {
 +        const int content_w =
 +            base::ClampCeil(params.trailing_exclusion.content.width());
-+        trailing_w = content_w + 8;
++        trailing_w = content_w + kSidebarCaptionGap;
 +        caption_h = base::ClampCeil(params.trailing_exclusion.content.height());
 +        collapsed_min_w = content_w + 10;
 +      }
@@ -1425,7 +1648,7 @@
    UpdateVerticalTabsCollapseButton();
    UpdateDynamicNewTabButton();
  
-@@ -2235,6 +2277,348 @@
+@@ -2235,6 +2277,346 @@
    return controller && controller->IsVerticalLayout();
  }
  
@@ -1543,11 +1766,9 @@
 +  const bool has_caption_exclusion =
 +      sidebar_leading_caption_exclusion_ > 0 ||
 +      sidebar_trailing_caption_exclusion_ > 0;
-+  const int caption_center_y =
-+      std::max(0, sidebar_caption_exclusion_height_ - 7);
-+  int y = has_caption_exclusion
-+              ? std::max(2, caption_center_y - row_height / 2)
-+              : h_pad;
++  const int header_height =
++      GetLayoutConstant(LayoutConstant::kSidebarHeaderHeight);
++  int y = (header_height - row_height) / 2;
 +
 +  const int row1_left = std::max(h_pad, sidebar_leading_caption_exclusion_);
 +  const int row1_right = std::max(
@@ -1616,7 +1837,7 @@
 +  }
 +
 +  if (has_row1_content) {
-+    y += row_height + row_gap;
++    y = std::max(y + row_height, sidebar_caption_exclusion_height_) + row_gap;
 +  }
 +
 +  // Row 2: Full-width URL bar.
@@ -1774,7 +1995,7 @@
  bool ToolbarView::IsVerticalTabsRightAligned() const {
    auto* controller =
        tabs::VerticalTabStripStateController::From(browser_view_->browser());
-@@ -2256,7 +2640,8 @@
+@@ -2256,7 +2638,8 @@
        tabs::VerticalTabStripStateController::From(browser_view_->browser());
    const bool zen_hide = browser_view_->IsZenModeEnabledForLayout() &&
                          !browser_view_->IsZenModeSideChromePinned();
@@ -1784,7 +2005,7 @@
                             show_vertical_tabs_collapse_button_.GetValue() &&
                             !zen_hide;
    // Let overflow layout decide whether the eligible button fits.
-@@ -2426,6 +2811,9 @@
+@@ -2426,6 +2809,9 @@
    // anchoring bubbles to a non-drawn view (e.g. on Ozone/Wayland) and always
    // return a valid view anchor by falling back to the contents view.
    if (anchor_not_drawn && browser_view_) {
@@ -1794,7 +2015,7 @@
      auto* top_container = browser_view_->top_container();
      CHECK(top_container);
      return views::BubbleAnchor(top_container);
-@@ -2570,7 +2958,7 @@
+@@ -2570,7 +2956,7 @@
  
  void ToolbarView::UpdateLocationBarCentering() {
    if (display_mode_ != DisplayMode::kNormal || !layout_manager_ ||
@@ -1803,7 +2024,7 @@
      return;
    }
  
-@@ -2586,7 +2974,8 @@
+@@ -2586,7 +2972,8 @@
  
  gfx::Rect ToolbarView::GetCenteredLocationBarBounds(gfx::Rect bounds,
                                                      int toolbar_width) const {
