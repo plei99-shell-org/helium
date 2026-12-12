@@ -469,3 +469,4 @@ helium/windows/updater/helper.patch
 helium/windows/updater/update-notifications.patch
 
 helium/ui/layout/sidebar.patch
+helium/macos/sidebar-app-branding.patch
